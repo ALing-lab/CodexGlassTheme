@@ -6,9 +6,11 @@
 
 ## 特性
 
-- **打开即自动应用**：启动 App 自动检测并连接 ChatGPT / Codex（`com.openai.codex`），一次性注入主题后即可直接关闭窗口。
-- **无需后台常驻**：无菜单栏图标、无 LaunchAgent、不保留长连接 WebSocket；页面内通过轻量 `MutationObserver` 维持样式，关闭本工具后主题依然生效。
-- **极简窗口界面**：仅保留预览图、状态提示以及 **「应用主题」** / **「卸载主题」** 两个按钮；点击预览图即可更换本地自定义背景（支持 PNG / JPG / WebP / HEIC）。
+- **打开即自动应用，用完即关**：启动 App 自动检测并连接 ChatGPT / Codex（`com.openai.codex`），一次性注入主题后即可关闭窗口，不占 Dock 或菜单栏。
+- **可选「后台监听」开关（登录项）**：
+  - 首次打开默认开启，在 **系统设置 → 通用 → 登录项与扩展** 添加轻量无界面监听进程（`CodexGlassTheme --watch`）；此后完全退出（`Cmd+Q`）并重开 ChatGPT 时也会自动重新应用主题。
+  - 关闭开关会立即停止并卸载该后台进程；点击 **「卸载主题」** 也会一并卸载后台进程并恢复 ChatGPT 原生外观。
+- **极简窗口界面**：仅保留预览图、状态提示、**「后台监听」** 开关以及 **「应用主题」** / **「卸载主题」** 两个按钮；点击预览图即可更换本地自定义背景（支持 PNG / JPG / WebP / HEIC）。
 - **丝滑无漂移、无底边白条**：
   - 壁纸使用独立 GPU 合成层（Blob URL `<img>`），高度锁定 100%、右边缘锚定并配左侧柔化渐变，横向缩放零漂移，原生全屏始终铺满。
   - 精准清除 ChatGPT `26.1218` 底部的 `footer` 实底/渐变遮罩与右侧按钮底色。
@@ -17,11 +19,11 @@
 
 ## 下载与使用
 
-1. 前往 [Releases](https://github.com/ALing-lab/CodexGlassTheme/releases) 下载最新的 `CodexGlassTheme-v1.0.0-macos-universal.zip`（支持 Apple Silicon 与 Intel，要求 macOS 13+）。
+1. 前往 [Releases](https://github.com/ALing-lab/CodexGlassTheme/releases) 下载最新的 `CodexGlassTheme-v1.1.0-macos-universal.zip`（支持 Apple Silicon 与 Intel，要求 macOS 13+）。
 2. 解压后将 `CodexGlassTheme.app` 拖入 `/Applications`（应用程序）。
-3. 双击打开即可自动应用主题（如尚未签名触发 Gatekeeper 提示，请在 **系统设置 → 隐私与安全性** 点击「仍要打开」）。
-4. 看到 **`✓ 已应用，可直接关闭窗口`** 后即可关掉本应用。
-5. 需要恢复原生外观时，重新打开并点击 **「卸载主题」**。
+3. 双击打开即可自动应用主题并开启「后台监听」（如尚未签名触发 Gatekeeper 提示，请在 **系统设置 → 隐私与安全性** 点击「仍要打开」）。
+4. 看到 **`✓ 已应用，可直接关闭窗口`** 后即可关掉本应用；后续 `Cmd+Q` 重开 ChatGPT 也会自动保留主题。
+5. 需要停用或恢复原生外观时，重新打开并关闭「后台监听」开关或直接点击 **「卸载主题」**（会同步卸载后台监听进程）。
 
 ## 从源码构建
 

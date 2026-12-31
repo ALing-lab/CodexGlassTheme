@@ -3,16 +3,20 @@ import Foundation
 import UniformTypeIdentifiers
 
 private let appBundleID = "io.github.aling-lab.codex-glass-theme"
+private let watcherLabel = "\(appBundleID).watcher"
 private let targetBundleID = "com.openai.codex"
 private let bootAnimBundleID = "community.dragoncodexboot.macos"
 private let cdpPort = 9341
 private let styleID = "codex-white-dragon-theme-style"
 private let bgID = "codex-wd-bg"
 private let bgImgID = "codex-wd-bg-img"
+private let hasInitializedWatcherKey = "hasInitializedWatcherV1"
 
 private let appSupportDir: URL = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/CodexGlassTheme", isDirectory: true)
 private let customImageURL: URL = appSupportDir.appendingPathComponent("custom-background.jpg")
+private let watcherPlistURL: URL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/LaunchAgents/\(watcherLabel).plist")
 private let logURL: URL = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Logs/CodexGlassTheme.log")
 
@@ -50,7 +54,7 @@ private struct CDPTarget: Decodable {
     let webSocketDebuggerUrl: String?
 }
 
-private final class OneShotCDPClient {
+private final class OneShotCDPClient: @unchecked Sendable {
     private let wsURL: URL
     private let session: URLSession
     private var task: URLSessionWebSocketTask?
@@ -65,6 +69,42 @@ private final class OneShotCDPClient {
         config.timeoutIntervalForRequest = 6
         config.timeoutIntervalForResource = 10
         self.session = URLSession(configuration: config)
+    }
+
+    private func allocateRequestID() -> Int {
+        lock.withLock {
+            let id = nextID
+            nextID += 1
+            return id
+        }
+    }
+
+    private func isClosed() -> Bool {
+        lock.withLock { closed }
+    }
+
+    private func storeContinuation(_ continuation: CheckedContinuation<[String: Any], Error>, for id: Int) -> Bool {
+        lock.withLock {
+            if closed { return false }
+            pending[id] = continuation
+            return true
+        }
+    }
+
+    private func takeContinuation(for id: Int) -> CheckedContinuation<[String: Any], Error>? {
+        lock.withLock { pending.removeValue(forKey: id) }
+    }
+
+    private func failAll(with error: Error) {
+        let waiters = lock.withLock { () -> [CheckedContinuation<[String: Any], Error>] in
+            closed = true
+            let list = Array(pending.values)
+            pending.removeAll()
+            return list
+        }
+        for waiter in waiters {
+            waiter.resume(throwing: error)
+        }
     }
 
     func connect() {
@@ -90,23 +130,16 @@ private final class OneShotCDPClient {
                 if let text,
                    let data = text.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let id = obj["id"] as? Int {
-                    self.lock.lock()
-                    let cont = self.pending.removeValue(forKey: id)
-                    self.lock.unlock()
-                    if let cont {
-                        if let err = obj["error"] as? [String: Any] {
-                            let msg = (err["message"] as? String) ?? "CDP error"
-                            cont.resume(throwing: NSError(domain: "CDP", code: -1, userInfo: [NSLocalizedDescriptionKey: msg]))
-                        } else {
-                            cont.resume(returning: (obj["result"] as? [String: Any]) ?? [:])
-                        }
+                   let id = obj["id"] as? Int,
+                   let cont = self.takeContinuation(for: id) {
+                    if let err = obj["error"] as? [String: Any] {
+                        let msg = (err["message"] as? String) ?? "CDP error"
+                        cont.resume(throwing: NSError(domain: "CDP", code: -1, userInfo: [NSLocalizedDescriptionKey: msg]))
+                    } else {
+                        cont.resume(returning: (obj["result"] as? [String: Any]) ?? [:])
                     }
                 }
-                self.lock.lock()
-                let isClosed = self.closed
-                self.lock.unlock()
-                if !isClosed {
+                if !self.isClosed() {
                     self.receiveLoop()
                 }
             case .failure(let error):
@@ -115,26 +148,11 @@ private final class OneShotCDPClient {
         }
     }
 
-    private func failAll(with error: Error) {
-        lock.lock()
-        closed = true
-        let waiters = Array(pending.values)
-        pending.removeAll()
-        lock.unlock()
-        for waiter in waiters {
-            waiter.resume(throwing: error)
-        }
-    }
-
     func evaluate(_ expression: String) async throws -> Any? {
         guard let task else {
             throw NSError(domain: "CDP", code: -2, userInfo: [NSLocalizedDescriptionKey: "WebSocket unavailable"])
         }
-        lock.lock()
-        let id = nextID
-        nextID += 1
-        lock.unlock()
-
+        let id = allocateRequestID()
         let payload: [String: Any] = [
             "id": id,
             "method": "Runtime.evaluate",
@@ -146,29 +164,21 @@ private final class OneShotCDPClient {
         }
 
         let res = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String: Any], Error>) in
-            lock.lock()
-            if closed {
-                lock.unlock()
+            guard storeContinuation(continuation, for: id) else {
                 continuation.resume(throwing: NSError(domain: "CDP", code: -2, userInfo: [NSLocalizedDescriptionKey: "WebSocket closed"]))
                 return
             }
-            pending[id] = continuation
-            lock.unlock()
 
             task.send(.string(text)) { [weak self] error in
-                if let error {
-                    self?.lock.lock()
-                    let cont = self?.pending.removeValue(forKey: id)
-                    self?.lock.unlock()
-                    cont?.resume(throwing: error)
+                if let error, let cont = self?.takeContinuation(for: id) {
+                    cont.resume(throwing: error)
                 }
             }
 
             DispatchQueue.global().asyncAfter(deadline: .now() + 6.0) { [weak self] in
-                self?.lock.lock()
-                let cont = self?.pending.removeValue(forKey: id)
-                self?.lock.unlock()
-                cont?.resume(throwing: NSError(domain: "CDP", code: -4, userInfo: [NSLocalizedDescriptionKey: "CDP timeout"]))
+                if let cont = self?.takeContinuation(for: id) {
+                    cont.resume(throwing: NSError(domain: "CDP", code: -4, userInfo: [NSLocalizedDescriptionKey: "CDP timeout"]))
+                }
             }
         }
         return (res["result"] as? [String: Any])?["value"]
@@ -178,6 +188,71 @@ private final class OneShotCDPClient {
         failAll(with: NSError(domain: "CDP", code: -5, userInfo: [NSLocalizedDescriptionKey: "Closed"]))
         task?.cancel(with: .goingAway, reason: nil)
         session.invalidateAndCancel()
+    }
+}
+
+private enum WatcherAgent {
+    static var isInstalled: Bool {
+        FileManager.default.fileExists(atPath: watcherPlistURL.path)
+    }
+
+    @discardableResult
+    private static func runLaunchctl(_ arguments: [String]) -> Int32 {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = arguments
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+
+    static func install() throws {
+        let executablePath = Bundle.main.executablePath ?? URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        let plist: [String: Any] = [
+            "Label": watcherLabel,
+            "ProgramArguments": [executablePath, "--watch"],
+            "RunAtLoad": true,
+            "KeepAlive": ["SuccessfulExit": false],
+            "ProcessType": "Interactive",
+            "LimitLoadToSessionType": "Aqua"
+        ]
+        try FileManager.default.createDirectory(
+            at: watcherPlistURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let uid = getuid()
+        _ = runLaunchctl(["bootout", "gui/\(uid)/\(watcherLabel)"])
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: watcherPlistURL, options: .atomic)
+        let status = runLaunchctl(["bootstrap", "gui/\(uid)", watcherPlistURL.path])
+        if status != 0 {
+            throw NSError(
+                domain: "WatcherAgent",
+                code: Int(status),
+                userInfo: [NSLocalizedDescriptionKey: "启动后台监听失败（launchctl exit \(status)）"]
+            )
+        }
+        log("Installed and started watcher LaunchAgent: \(watcherLabel)")
+    }
+
+    static func uninstall() {
+        let uid = getuid()
+        let legacyLabels = [watcherLabel, "local.codex.whitedragon-theme", appBundleID]
+        for label in legacyLabels {
+            let plist = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+            _ = runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
+            if FileManager.default.fileExists(atPath: plist.path) {
+                try? FileManager.default.removeItem(at: plist)
+                log("Removed LaunchAgent: \(label)")
+            }
+        }
     }
 }
 
@@ -199,7 +274,7 @@ private enum ThemeEngine {
         return (css, imgData.base64EncodedString())
     }
 
-    private static func resolveTargetAppURL() -> URL? {
+    static func resolveTargetAppURL() -> URL? {
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: targetBundleID),
            FileManager.default.fileExists(atPath: url.path) {
             return url
@@ -212,19 +287,19 @@ private enum ThemeEngine {
         return nil
     }
 
-    private static func runningTargetApp() -> NSRunningApplication? {
+    static func runningTargetApp() -> NSRunningApplication? {
         NSWorkspace.shared.runningApplications.first {
             $0.bundleIdentifier == targetBundleID && !$0.isTerminated
         }
     }
 
-    private static func isDragonBootRunning() -> Bool {
+    static func isDragonBootRunning() -> Bool {
         NSWorkspace.shared.runningApplications.contains {
             $0.bundleIdentifier == bootAnimBundleID && !$0.isTerminated
         }
     }
 
-    private static func isProcessUsingCDP(pid: pid_t) -> Bool {
+    static func isProcessUsingCDP(pid: pid_t) -> Bool {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
         task.arguments = ["-p", "\(pid)", "-o", "args="]
@@ -242,7 +317,7 @@ private enum ThemeEngine {
         }
     }
 
-    private static func launchTargetWithCDP(appURL: URL) {
+    static func launchTargetWithCDP(appURL: URL) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         task.arguments = [
@@ -264,6 +339,30 @@ private enum ThemeEngine {
             return try JSONDecoder().decode([CDPTarget].self, from: data)
         } catch {
             return nil
+        }
+    }
+
+    static func ensureInstalledIfPresent() async {
+        guard let assets = loadAssets(),
+              let targets = await fetchTargets() else { return }
+        let pages = targets.filter {
+            $0.type == "page" && $0.url.hasPrefix("app://-/index.html") && $0.webSocketDebuggerUrl != nil
+        }
+        guard !pages.isEmpty else { return }
+        let checkExpr = "Boolean(document.getElementById(\(jsStringLiteral(styleID))) && document.getElementById(\(jsStringLiteral(bgID))) && document.getElementById(\(jsStringLiteral(bgImgID)))?.src)"
+        let script = makeInjectScript(css: assets.css, imageBase64: assets.imageBase64)
+
+        for target in pages {
+            guard let wsStr = target.webSocketDebuggerUrl, let wsURL = URL(string: wsStr) else { continue }
+            let client = OneShotCDPClient(wsURL: wsURL)
+            client.connect()
+            defer { client.close() }
+            if let present = try? await client.evaluate(checkExpr) as? Bool, present {
+                continue
+            }
+            if let value = try? await client.evaluate(script) as? [String: Any], (value["ok"] as? Bool) == true {
+                log("Watcher applied theme to target \(target.id) (\(target.url))")
+            }
         }
     }
 
@@ -333,7 +432,7 @@ private enum ThemeEngine {
                 let value = try await client.evaluate(script)
                 if let dict = value as? [String: Any], (dict["ok"] as? Bool) == true {
                     appliedCount += 1
-                    log("One-shot applied theme to target \(target.id) (\(target.url))")
+                    log("Applied theme to target \(target.id) (\(target.url))")
                 }
             } catch {
                 lastError = error
@@ -348,7 +447,7 @@ private enum ThemeEngine {
     }
 
     static func uninstall() async -> Result<Int, Error> {
-        removeLegacyLaunchAgents()
+        WatcherAgent.uninstall()
 
         var removedCount = 0
         if let targets = await fetchTargets() {
@@ -383,26 +482,6 @@ private enum ThemeEngine {
             }
         }
         return .success(removedCount)
-    }
-
-    private static func removeLegacyLaunchAgents() {
-        let uid = getuid()
-        let labels = ["local.codex.whitedragon-theme", appBundleID]
-        for label in labels {
-            let plist = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/LaunchAgents/\(label).plist")
-            if FileManager.default.fileExists(atPath: plist.path) {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-                proc.arguments = ["bootout", "gui/\(uid)/\(label)"]
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
-                try? proc.run()
-                proc.waitUntilExit()
-                try? FileManager.default.removeItem(at: plist)
-                log("Removed legacy LaunchAgent \(label)")
-            }
-        }
     }
 
     private static func makeInjectScript(css: String, imageBase64: String) -> String {
@@ -505,6 +584,73 @@ private enum ThemeEngine {
     }
 }
 
+@MainActor
+private final class WatchController {
+    private var launchObserver: NSObjectProtocol?
+    private var activateObserver: NSObjectProtocol?
+    private var handlingLaunch = false
+    private var lastActivateCheck = Date.distantPast
+
+    func start() {
+        let ws = NSWorkspace.shared.notificationCenter
+        launchObserver = ws.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: NSWorkspace.shared,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == targetBundleID else { return }
+            Task { @MainActor [weak self] in self?.handleChatGPTLaunch(app) }
+        }
+        activateObserver = ws.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: NSWorkspace.shared,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == targetBundleID else { return }
+            Task { @MainActor [weak self] in self?.handleChatGPTActivate() }
+        }
+        log("Watcher started (--watch mode)")
+        Task.detached(priority: .utility) {
+            await ThemeEngine.ensureInstalledIfPresent()
+        }
+    }
+
+    private func handleChatGPTLaunch(_ app: NSRunningApplication) {
+        guard !handlingLaunch else { return }
+        handlingLaunch = true
+        let dragonRunning = ThemeEngine.isDragonBootRunning()
+        log("Watcher detected ChatGPT launch pid=\(app.processIdentifier) dragonRunning=\(dragonRunning)")
+        Task.detached(priority: .utility) { [weak self] in
+            defer {
+                DispatchQueue.main.async {
+                    self?.handlingLaunch = false
+                }
+            }
+            if dragonRunning {
+                // Let DragonCodexBoot finish its anti-flash CDP relaunch on port 9341.
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                if await ThemeEngine.fetchTargets() == nil {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+            } else {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+            }
+            _ = await ThemeEngine.apply { _ in }
+        }
+    }
+
+    private func handleChatGPTActivate() {
+        let now = Date()
+        guard now.timeIntervalSince(lastActivateCheck) >= 10 else { return }
+        lastActivateCheck = now
+        Task.detached(priority: .utility) {
+            await ThemeEngine.ensureInstalledIfPresent()
+        }
+    }
+}
+
 private final class PreviewImageView: NSView {
     private let imageLayer = CALayer()
     private var imageSize: CGSize = .zero
@@ -562,28 +708,53 @@ private final class PreviewImageView: NSView {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let watchMode = CommandLine.arguments.contains("--watch")
+    private var watchController: WatchController?
     private var window: NSWindow!
     private var previewView: PreviewImageView!
     private var statusLabel: NSTextField!
+    private var watcherSwitch: NSSwitch!
     private var applyButton: NSButton!
     private var uninstallButton: NSButton!
     private var isBusy = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if watchMode {
+            NSApp.setActivationPolicy(.accessory)
+            watchController = WatchController()
+            watchController?.start()
+            return
+        }
+
         NSApp.setActivationPolicy(.regular)
-        log("CodexGlassTheme v1.0.0 launched")
+        log("CodexGlassTheme v1.1.0 GUI launched")
         buildWindow()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: hasInitializedWatcherKey) {
+            defaults.set(true, forKey: hasInitializedWatcherKey)
+            do {
+                try WatcherAgent.install()
+                watcherSwitch.state = .on
+            } catch {
+                watcherSwitch.state = .off
+                log("First-run watcher install failed: \(error.localizedDescription)")
+            }
+        } else {
+            watcherSwitch.state = WatcherAgent.isInstalled ? .on : .off
+        }
+
         applyTheme()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        !watchMode
     }
 
     private func buildWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 380, height: 286)
+        let rect = NSRect(x: 0, y: 0, width: 380, height: 328)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -598,7 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         content.wantsLayer = true
         window.contentView = content
 
-        previewView = PreviewImageView(frame: NSRect(x: 20, y: 134, width: 340, height: 132))
+        previewView = PreviewImageView(frame: NSRect(x: 20, y: 176, width: 340, height: 132))
         if let imgURL = ThemeEngine.currentImageURL() {
             previewView.setImage(NSImage(contentsOf: imgURL))
         }
@@ -610,7 +781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let titleLabel = NSTextField(labelWithString: "CodexGlassTheme · 白龙柔光")
         titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
         titleLabel.alignment = .center
-        titleLabel.frame = NSRect(x: 20, y: 98, width: 340, height: 24)
+        titleLabel.frame = NSRect(x: 20, y: 140, width: 340, height: 24)
         content.addSubview(titleLabel)
 
         statusLabel = NSTextField(labelWithString: "正在自动应用主题…")
@@ -618,20 +789,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .center
         statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.frame = NSRect(x: 20, y: 70, width: 340, height: 20)
+        statusLabel.frame = NSRect(x: 20, y: 114, width: 340, height: 20)
         content.addSubview(statusLabel)
+
+        let switchRow = NSView(frame: NSRect(x: 28, y: 66, width: 324, height: 38))
+        switchRow.wantsLayer = true
+        switchRow.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        switchRow.layer?.cornerRadius = 10
+        switchRow.layer?.borderWidth = 1
+        switchRow.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        content.addSubview(switchRow)
+
+        let switchTitle = NSTextField(labelWithString: "后台监听")
+        switchTitle.font = .systemFont(ofSize: 13, weight: .medium)
+        switchTitle.frame = NSRect(x: 12, y: 15, width: 120, height: 17)
+        switchRow.addSubview(switchTitle)
+
+        let switchSubtitle = NSTextField(labelWithString: "重开 ChatGPT 自动应用（登录项）")
+        switchSubtitle.font = .systemFont(ofSize: 11, weight: .regular)
+        switchSubtitle.textColor = .secondaryLabelColor
+        switchSubtitle.frame = NSRect(x: 12, y: 3, width: 240, height: 14)
+        switchRow.addSubview(switchSubtitle)
+
+        watcherSwitch = NSSwitch(frame: NSRect(x: 274, y: 8, width: 38, height: 22))
+        watcherSwitch.target = self
+        watcherSwitch.action = #selector(watcherSwitchToggled)
+        watcherSwitch.state = WatcherAgent.isInstalled ? .on : .off
+        switchRow.addSubview(watcherSwitch)
 
         applyButton = NSButton(title: "应用主题", target: self, action: #selector(applyButtonTapped))
         applyButton.bezelStyle = .rounded
         applyButton.keyEquivalent = "\r"
         applyButton.controlSize = .large
-        applyButton.frame = NSRect(x: 42, y: 20, width: 140, height: 34)
+        applyButton.frame = NSRect(x: 42, y: 18, width: 140, height: 34)
         content.addSubview(applyButton)
 
         uninstallButton = NSButton(title: "卸载主题", target: self, action: #selector(uninstallButtonTapped))
         uninstallButton.bezelStyle = .rounded
         uninstallButton.controlSize = .large
-        uninstallButton.frame = NSRect(x: 198, y: 20, width: 140, height: 34)
+        uninstallButton.frame = NSRect(x: 198, y: 18, width: 140, height: 34)
         content.addSubview(uninstallButton)
     }
 
@@ -639,8 +835,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isBusy = busy
         applyButton.isEnabled = !busy
         uninstallButton.isEnabled = !busy
+        watcherSwitch.isEnabled = !busy
         if let status {
             statusLabel.stringValue = status
+        }
+    }
+
+    @objc private func watcherSwitchToggled() {
+        if watcherSwitch.state == .on {
+            do {
+                try WatcherAgent.install()
+                statusLabel.textColor = .systemGreen
+                statusLabel.stringValue = "✓ 已开启后台监听（重开 ChatGPT 自动应用）"
+            } catch {
+                watcherSwitch.state = .off
+                statusLabel.textColor = .systemRed
+                statusLabel.stringValue = error.localizedDescription
+            }
+        } else {
+            WatcherAgent.uninstall()
+            statusLabel.textColor = .secondaryLabelColor
+            statusLabel.stringValue = "已关闭并卸载后台监听进程"
         }
     }
 
@@ -662,7 +877,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch result {
             case .success:
                 self.statusLabel.textColor = NSColor.systemGreen
-                self.setBusy(false, status: "✓ 已应用，可直接关闭窗口（无需常驻）")
+                let suffix = self.watcherSwitch.state == .on ? "（后台监听已开启）" : ""
+                self.setBusy(false, status: "✓ 已应用，可直接关闭窗口\(suffix)")
             case .failure(let error):
                 self.statusLabel.textColor = NSColor.systemRed
                 self.setBusy(false, status: error.localizedDescription)
@@ -672,15 +888,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func uninstallTheme() {
         guard !isBusy else { return }
-        setBusy(true, status: "正在卸载主题…")
+        setBusy(true, status: "正在卸载主题与后台监听…")
         Task { @MainActor in
             _ = await ThemeEngine.uninstall()
+            self.watcherSwitch.state = .off
             try? FileManager.default.removeItem(at: customImageURL)
             if let defaultURL = Bundle.main.resourceURL?.appendingPathComponent("white-dragon.jpg") {
                 self.previewView.setImage(NSImage(contentsOf: defaultURL))
             }
             self.statusLabel.textColor = .secondaryLabelColor
-            self.setBusy(false, status: "✓ 已卸载主题，ChatGPT 已恢复原生外观")
+            self.setBusy(false, status: "✓ 已卸载主题与后台监听，ChatGPT 已恢复原生外观")
         }
     }
 
