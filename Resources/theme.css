@@ -1,0 +1,138 @@
+/* 白龙 · 柔光 — GPU-composited DOM theme for ChatGPT / Codex 26.1218 */
+
+html {
+  background: #ffffff !important;
+}
+
+/* 1. GPU 合成背景层：高度锁定 100%、右边缘锚定，横向缩放零漂移，全屏/切空间始终铺满 */
+#codex-wd-bg {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 0 !important;
+  pointer-events: none !important;
+  overflow: hidden !important;
+  background: #ffffff !important;
+  contain: strict !important;
+  transform: translateZ(0) !important;
+  backface-visibility: hidden !important;
+}
+
+#codex-wd-bg-img {
+  position: absolute !important;
+  top: 0 !important;
+  right: 0 !important;
+  height: 100% !important;
+  width: auto !important;
+  max-width: none !important;
+  display: block !important;
+  pointer-events: none !important;
+  user-select: none !important;
+  -webkit-user-drag: none !important;
+  transform: translateZ(0) !important;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 100%) !important;
+  mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 100%) !important;
+}
+
+/* 2. 清除外层实底与底部白条遮罩（仅保留结构、弹窗与设置页实底） */
+body,
+#root,
+.macos-window-backdrop,
+[class*="backing-"],
+[class*="backing-"]::before,
+[class*="backing-"]::after,
+[class*="macPane-"],
+[class*="macPane-"]::before,
+[class*="macPane-"]::after,
+div[class*="footer-"][class*="shiftWithTranscript-"],
+div[class*="footer-"][class*="shiftWithTranscript-"]::before,
+div[class*="footer-"][class*="shiftWithTranscript-"]::after,
+[data-app-shell-page-surface="true"],
+[data-app-shell-frame="true"],
+main[data-app-shell-main-surface],
+main:is(.main-surface, [data-app-shell-main-surface], [class*="_MainContentSurface_"]),
+main.flex.h-full.min-h-0.flex-col.overflow-hidden.bg-surface.no-drag,
+[data-app-shell-main-content-top-fade]:not(:has(*)),
+[data-app-shell-fade="true"],
+.app-shell-main-content-top-fade,
+[class*="_MainContentTopFade_"],
+.thread-scroll-container,
+[data-rail-home-surface="home"] {
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+#root {
+  position: relative !important;
+  z-index: 1 !important;
+}
+
+/* 3. 左侧栏：轻透白底（左侧已是纯白区域，无需全栏模糊，缩放零卡顿） */
+aside.app-shell-left-panel {
+  background: rgba(252, 251, 254, 0.94) !important;
+  border-right: 1px solid rgba(150, 117, 201, 0.14) !important;
+}
+
+/* 4. 顶栏轻透 */
+header[data-app-shell-titlebar="true"],
+header:is(.app-header-tint, [data-app-shell-header-edge-scroll], [class*="_Header_"]) {
+  background: transparent !important;
+  background-image: none !important;
+  border-bottom-color: rgba(150, 117, 201, 0.10) !important;
+}
+
+/* 5. 输入框（Composer）：唯一保留真实毛玻璃效果的小胶囊，高颜值低开销 */
+:is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"], [data-composer-surface-variant][data-composer-radius-variant]) {
+  background: rgba(255, 255, 255, 0.72) !important;
+  backdrop-filter: blur(16px) saturate(155%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(155%) !important;
+  border: 1px solid rgba(150, 117, 201, 0.30) !important;
+  box-shadow:
+    0 8px 26px rgba(78, 62, 118, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.90) !important;
+}
+
+:is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"], [data-composer-surface-variant][data-composer-radius-variant]):focus-within {
+  background: rgba(255, 255, 255, 0.82) !important;
+  border-color: rgba(150, 117, 201, 0.48) !important;
+  box-shadow:
+    0 10px 30px rgba(96, 76, 152, 0.15),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96) !important;
+}
+
+:is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"], [data-composer-surface-variant][data-composer-radius-variant]) :is(textarea, [contenteditable="true"]),
+[data-composer-trailing-controls="true"] {
+  background: transparent !important;
+}
+
+:is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"], [data-composer-surface-variant][data-composer-radius-variant]) :is(textarea, [contenteditable="true"]) {
+  color: #242030 !important;
+}
+
+/* 6. 对话消息卡片：高对比半透明柔白底（避免多卡片 blur 导致缩放卡顿） */
+div[data-transcript-key^="assistant-message-"],
+[data-local-conversation-final-assistant="true"] {
+  background: rgba(255, 255, 255, 0.86) !important;
+  border: 1px solid rgba(150, 117, 201, 0.16) !important;
+  border-radius: 16px !important;
+  padding: 12px 16px !important;
+  box-shadow: 0 2px 10px rgba(72, 58, 108, 0.05) !important;
+  color: #242030 !important;
+}
+
+div[data-transcript-key^="user-message-"] {
+  background: transparent !important;
+}
+
+/* 7. 首页标题柔和白光描边 */
+[role="main"] :is(h1, h2) {
+  color: #2a243a !important;
+  text-shadow: 0 1px 14px rgba(255, 255, 255, 0.96), 0 0 6px rgba(255, 255, 255, 0.90) !important;
+}
+
+/* 8. 弹窗、下拉菜单、设置页保持清晰实底 */
+[role="dialog"],
+[role="menu"],
+[data-radix-popper-content-wrapper] > *,
+[data-settings-panel-slug] {
+  background: rgba(255, 255, 255, 0.96) !important;
+}
