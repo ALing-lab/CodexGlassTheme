@@ -40,7 +40,13 @@ cd CodexGlassTheme
 
 - 通过 ChatGPT / Codex 桌面端自带的本机回环调试端口（`127.0.0.1:9341`）进行一次性 WebSocket 注入，完成后立即断开。
 - 若 ChatGPT 尚未启动或未开启端口 `9341`，会自动拉起或重启 ChatGPT 并注入主题。
-- 注：如果完全退出（`Cmd+Q`）并从原版图标重启了 ChatGPT（未带调试端口），重新双击一下 `CodexGlassTheme.app` 即可再次一键应用；若搭配支持自动衔接端口的启动动画使用，也可实现日常无感开启。
+- 开启「后台监听」开关后，即使完全退出（`Cmd+Q`）并从原版图标重开 ChatGPT，监听进程也会自动重新启用端口 `9341` 并应用主题；若关闭该开关，则每次重开 ChatGPT 后再双击一下 `CodexGlassTheme.app` 即可。
+
+## 主题来源与致谢
+
+- **默认内置壁纸「白龙 · 柔光」**（`Resources/white-dragon.jpg`）：来源于 [DreamSkin.cc](https://dreamskin.cc/gallery) 社区主题 `白龙 · 柔光`（`white-dragon-v`），原作者 **DaiNaAuToMan**，采用 **CC BY-NC 4.0**（署名-非商业性使用 4.0 国际许可协议），详见 [ASSETS-LICENSE.md](ASSETS-LICENSE.md)。
+- **换肤思路致谢**：感谢 [Fei-Away/Codex-Dream-Skin](https://github.com/Fei-Away/Codex-Dream-Skin) 社区在 Codex 桌面端本机回环 CDP 注入与 DOM 适配上的开源贡献。
+- **版权与替换说明**：内置壁纸仅作个人非商业使用；点击应用窗口预览图即可随时替换为自有图片。如原作者或权利人对收录有任何异议，请提 Issue 联系，我会立即处理或移除。
 
 ## 许可与声明
 
